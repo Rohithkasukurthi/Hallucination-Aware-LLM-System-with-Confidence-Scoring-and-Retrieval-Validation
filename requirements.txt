@@ -6,3 +6,4 @@ plotly
 asyncio
 python-dotenv
 nest_asyncio
+scikit-learn

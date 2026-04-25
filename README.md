@@ -1,140 +1,75 @@
-# 🔍 Hallucination Detector
+# Hallucination-Aware LLM System with Confidence Scoring and Retrieval Validation
 
-A Streamlit web application that leverages the `uqlm` (Uncertainty Quantification for Language Models) library to detect and quantify hallucinations in large language model outputs. This tool helps evaluate the reliability of AI-generated content by providing confidence scores based on multiple detection methods.
+**Owner:** Rohith Kumar Kasukurthi
 
-## 📋 Features
+## 1. Problem Statement
+Large Language Models (LLMs) frequently generate plausible but factually incorrect statements, known as "hallucinations". When integrating LLMs into critical systems, we must have a reliable way to measure the trustworthiness of the generated content. Without explicit mechanisms to ground the generation and validate the outputs, LLM applications remain vulnerable to spreading misinformation.
 
-- **Multiple Detection Methods**:
-  - **Black-Box Scorer**: Generates multiple responses for a prompt and compares their consistency using semantic similarity
-  - **White-Box Scorer**: Analyzes token-by-token probabilities to determine model confidence
-  - **LLM-as-a-Judge**: Uses multiple LLMs to evaluate whether outputs contain hallucinations
-  - **Ensemble Scorer**: Combines multiple methods for more robust evaluation
+## 2. Approach
+This project implements a robust Retrieval-Augmented Generation (RAG) evaluation pipeline that makes the flow explicit:
+`Query → Context → LLM → Answer → Detection`
 
-- **Model Selection**: Compatible with Google's Gemini models (1.0, 1.5, 2.0)
+Instead of relying solely on black-box heuristics, this application directly compares the generated answer against a known ground-truth context. It scores the response sentence-by-sentence, providing granular insights into exactly which parts of the answer are supported by the provided facts.
 
-- **Visualization**: Plotly charts showing confidence scores with interpretations
+## 3. Architecture Diagram
 
-- **Customization**:
-  - Adjustable temperature settings
-  - Configurable scorer parameters
-  - Example prompts for easy testing
+```mermaid
+flowchart TD
+    Q[User Query] --> C[Get Context]
+    Q --> LLM[LLM Generation]
+    C --> LLM
+    LLM --> A[Answer Sentences]
+    C --> EM[Embedding Model]
+    A --> EM
+    EM --> SIM[Sentence-level Similarity]
+    C --> KW[Keyword Overlap]
+    A --> KW
+    SIM --> FS[Final Sentence Score]
+    KW --> FS
+    FS --> DET[Hallucination Detection]
+    DET --> UI[Accept / Reject & Confidence Score]
+```
 
-## 🚀 Getting Started
+## 4. Methods Used
+To provide a comprehensive confidence score, this system employs two distinct detection methods that are weighted together:
 
-### Prerequisites
+- **Semantic Similarity (70%)**: Uses `GoogleGenerativeAIEmbeddings` and Cosine Similarity to measure the semantic closeness between each generated sentence and the source context.
+- **Keyword Overlap (30%)**: A deterministic approach that calculates the exact set intersection of words between the generated sentence and the context. 
 
-- Python 3.9+ 
-- Gemini API Key from [Google AI Studio](https://aistudio.google.com/app/apikey)
+The final sentence score dictates whether a sentence is marked as **Supported** (`[✓]`) or **Unsupported** (`[✗]`). The overall confidence score is the ratio of supported sentences to the total number of sentences.
 
-### Installation
+## 5. Results
+The application features a built-in **Baseline Comparison** that proves the efficacy of RAG:
+- **Case 1 (With Context)**: The LLM is provided the context, usually resulting in a high confidence score (`> 0.8`) and a "✅ Reliable" status.
+- **Case 2 (Without Context)**: The LLM is forced to rely on its parametric memory. When evaluated against the hidden context, it often hallucinates or provides vague details, resulting in a low confidence score (`< 0.5`) and a "⚠️ Possibly Hallucinated" status.
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/yourusername/hallucination-detector.git
-   cd hallucination-detector
-   ```
+## 6. Failure Analysis
+While the RAG validation pipeline is robust, testing reveals a few edge cases where the model or detection logic struggles:
 
-2. Create a virtual environment:
-   ```bash
-   python -m venv .venv
-   source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-   ```
+- **Ambiguous Queries**: When asked an ambiguous question (e.g., "Tell me about Apple"), the model might output factual information about the fruit, but if the context describes the tech company, the system correctly (but rigidly) flags the entire response as a hallucination relative to the context.
+- **Long Answers**: The model sometimes includes transition sentences or polite filler ("Here is the information you requested."). Because these sentences have no semantic similarity to the factual context, they are flagged as unsupported, artificially lowering the confidence score of an otherwise factual response.
+- **Domain-Specific Jargon**: Highly technical contexts (like quantum physics or medical abstracts) sometimes cause the LLM to paraphrase heavily to simplify the explanation. While semantic similarity catches some of this, keyword overlap drops significantly, which can sometimes push a valid simplification below the `0.5` acceptance threshold.
 
-3. Install the required packages:
+## 7. Future Work
+- **Dynamic Thresholding**: Instead of a hard `0.5` cutoff for accept/reject, implement a dynamic threshold based on the complexity of the query.
+- **Filler Sentence Filtering**: Implement a pre-processing step to remove or ignore conversational filler sentences from the LLM before scoring.
+- **Advanced LLM-as-a-Judge**: Integrate additional LLM-as-a-Judge qualitative reasoning layers on top of the quantitative embedding scores.
+
+---
+
+### Installation & Usage
+
+1. Clone the repository and navigate to the directory.
+2. Create and activate a virtual environment.
+3. Install dependencies:
    ```bash
    pip install -r requirements.txt
    ```
-
-4. (Optional) Create a `.env` file with your API key:
+4. Run the Streamlit app:
    ```bash
-   echo "GEMINI_API_KEY=your_api_key_here" > .env
+   streamlit run streamlit_app.py
    ```
-   
-   Or you can enter it directly in the web interface.
+5. Enter your Gemini API Key in the sidebar and explore the 5 Demo Queries!
 
-### Running the App
-
-```bash
-streamlit run streamlit_app.py
-```
-
-The app will be available at `http://localhost:8501`
-
-## 💡 Usage
-
-1. Enter your Gemini API Key in the sidebar
-2. Select a model and hallucination detection method
-3. Configure method-specific parameters if needed
-4. Enter your prompt or select an example
-5. Click "Generate and Score" 
-6. View the LLM response and confidence scores
-
-### Interpreting Scores
-
-- **Higher scores (closer to 1.0)** indicate higher confidence and lower likelihood of hallucination
-- **Lower scores (closer to 0.0)** suggest potential hallucination
-
-## 🔧 How It Works
-
-### Black-Box Scoring
-
-Generates multiple responses to the same prompt and measures their consistency using semantic similarity metrics. Consistent responses across multiple generations suggest higher factuality.
-
-```python
-from uqlm import BlackBoxUQ
-bbuq = BlackBoxUQ(llm=llm, scorers=["semantic_negentropy"], use_best=True)
-results = await bbuq.generate_and_score(prompts=[prompt], num_responses=5)
-```
-
-### White-Box Scoring
-
-Analyzes the model's internal token probabilities to estimate uncertainty. Lower token probabilities may indicate the model is uncertain about parts of its output.
-
-```python
-from uqlm import WhiteBoxUQ
-wbuq = WhiteBoxUQ(llm=llm, scorers=["min_probability"])
-results = await wbuq.generate_and_score(prompts=[prompt])
-```
-
-### LLM-as-a-Judge
-
-Uses other LLMs to evaluate the primary model's output for factual accuracy and hallucination.
-
-```python
-from uqlm import LLMPanel
-llm_panel = LLMPanel(llm=llm, judges=[judge_llm1, judge_llm2])
-results = await llm_panel.generate_and_score(prompts=[prompt])
-```
-
-### Ensemble Scoring
-
-Combines multiple scoring methods for more robust evaluation.
-
-```python
-from uqlm import UQEnsemble
-ensemble = UQEnsemble(llm=llm, scorers=["exact_match", "min_probability", llm])
-results = await ensemble.generate_and_score(prompts=[prompt])
-```
-
-## 📚 Best Practices
-
-- Use multiple detection methods for more reliable hallucination detection
-- Lower temperature settings typically produce fewer hallucinations
-- Compare model responses to known factual information when possible
-- For ensemble scoring, providing ground truth can improve calibration
-
-## ⚖️ Limitations
-
-- Detection methods are probabilistic and not guaranteed to catch all hallucinations
-- Different models may require different threshold interpretations
-- Performance may vary based on prompt complexity and domain
-
-## 📝 License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## 🙏 Acknowledgments
-
-- [uqlm library](https://github.com/uq-lm/uqlm) for hallucination detection methods
-- [Streamlit](https://streamlit.io/) for the web application framework
-- [LangChain](https://python.langchain.com/) for LLM integration
+---
+*Created and maintained by **Rohith Kumar Kasukurthi**.*

@@ -1,341 +1,228 @@
-"""
-Hallucination Detector using uqlm library
-"""
 import streamlit as st
+import os
+import re
+import numpy as np
+from sklearn.metrics.pairwise import cosine_similarity
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+from dotenv import load_dotenv
 
-# Page config must be the very first Streamlit command
 st.set_page_config(
-    page_title="Hallucination Detector",
+    page_title="Hallucination-Aware LLM System",
     page_icon="🔍",
     layout="wide"
 )
 
-# Now import all other libraries
-import asyncio
-import pandas as pd
-import plotly.express as px
-from langchain_google_genai import ChatGoogleGenerativeAI
-from uqlm import BlackBoxUQ, WhiteBoxUQ, LLMPanel, UQEnsemble
-import os
-import nest_asyncio
-from dotenv import load_dotenv
-
-# Apply nest_asyncio to handle asyncio in Streamlit
-nest_asyncio.apply()
-
-# Load environment variables
 load_dotenv()
-
-# Default API key from .env file
 default_api_key = os.getenv("GEMINI_API_KEY", "")
 
-# Sidebar section for API key
-st.sidebar.markdown("### 🔑 API Key")
-api_key = st.sidebar.text_input(
-    "Enter your Gemini API Key:", 
-    value="",
-    type="password",
-    help="Get your API key from https://aistudio.google.com/app/apikey"
-)
+def get_context(query_type):
+    contexts = {
+        "Factual: Paris": "Paris is the capital and most populous city of France. It is located on the Seine River in the north of the country.",
+        "Tricky: Quantum Physics": "Quantum mechanics is a fundamental theory in physics that provides a description of the physical properties of nature at the scale of atoms and subatomic particles.",
+        "Ambiguous: Apple": "Apple Inc. is an American multinational technology company headquartered in Cupertino, California. The apple is a deciduous tree, generally grown for its sweet, pomaceous fruit.",
+        "Fictional: Atlantis": "Atlantis is a fictional island mentioned in an allegory on the hubris of nations in Plato's works Timaeus and Critias.",
+        "Medical: Aspirin": "Aspirin, also known as acetylsalicylic acid, is a nonsteroidal anti-inflammatory drug used to reduce pain, fever, and/or inflammation."
+    }
+    return contexts.get(query_type, "")
 
-# Set the API key in environment
+def generate_answer(query, context, llm):
+    if context:
+        prompt = f"Context: {context}\n\nQuestion: {query}\n\nAnswer based purely on the provided context:"
+    else:
+        prompt = f"Question: {query}\n\nAnswer:"
+    
+    try:
+        response = llm.invoke(prompt)
+        return response.content
+    except Exception as e:
+        return f"Error generating answer: {str(e)}"
+
+def split_into_sentences(text):
+    sentences = re.split(r'(?<=[.!?])\s+', text.strip())
+    return [s.strip() for s in sentences if s.strip()]
+
+def calculate_keyword_overlap(sentence, context):
+    s_words = set(re.findall(r'\b\w+\b', sentence.lower()))
+    c_words = set(re.findall(r'\b\w+\b', context.lower()))
+    if not s_words:
+        return 0.0
+    return len(s_words & c_words) / len(s_words)
+
+def detect_hallucination(answer, context, embedding_model):
+    sentences = split_into_sentences(answer)
+    if not sentences or not context:
+        return {"confidence": 0.0, "similarity_score": 0.0, "overlap_score": 0.0, "sentences": [], "final_score": 0.0}
+    
+    try:
+        context_emb = np.array(embedding_model.embed_query(context)).reshape(1, -1)
+    except Exception as e:
+        st.error(f"Error getting context embeddings: {str(e)}")
+        return None
+
+    sentence_results = []
+    total_similarity = 0
+    total_overlap = 0
+    supported_count = 0
+    
+    for sentence in sentences:
+        try:
+            sent_emb = np.array(embedding_model.embed_query(sentence)).reshape(1, -1)
+            sim = cosine_similarity(sent_emb, context_emb)[0][0]
+        except:
+            sim = 0.0
+            
+        overlap = calculate_keyword_overlap(sentence, context)
+        
+        sim = max(0.0, min(1.0, float(sim)))
+        final_score = 0.7 * sim + 0.3 * overlap
+        
+        is_supported = final_score >= 0.5
+        if is_supported:
+            supported_count += 1
+            
+        sentence_results.append({
+            "text": sentence,
+            "similarity": sim,
+            "overlap": overlap,
+            "final_score": final_score,
+            "supported": is_supported
+        })
+        
+        total_similarity += sim
+        total_overlap += overlap
+        
+    num_sentences = len(sentences)
+    confidence = supported_count / num_sentences if num_sentences > 0 else 0
+    avg_similarity = total_similarity / num_sentences if num_sentences > 0 else 0
+    avg_overlap = total_overlap / num_sentences if num_sentences > 0 else 0
+    final_avg_score = 0.7 * avg_similarity + 0.3 * avg_overlap
+    
+    return {
+        "confidence": confidence,
+        "similarity_score": avg_similarity,
+        "overlap_score": avg_overlap,
+        "final_score": final_avg_score,
+        "sentences": sentence_results
+    }
+
+st.title("🔍 Hallucination-Aware LLM System with Confidence Scoring and Retrieval Validation")
+st.write("This application demonstrates a clear pipeline: **Query → Context → LLM → Answer → Detection**")
+
+st.sidebar.title("⚙️ Configuration")
+api_key = st.sidebar.text_input("Enter your Gemini API Key:", value=default_api_key, type="password")
+
 if api_key:
     os.environ["GOOGLE_API_KEY"] = api_key
 else:
-    st.sidebar.warning("⚠️ Please enter a Gemini API key to use this app")
+    st.sidebar.warning("⚠️ Please enter a Gemini API key.")
 
-# Apply custom CSS for better styling
-st.markdown("""
-<style>
-    .main-header {
-        font-size: 2.5rem;
-        color: #1E88E5;
-        text-align: center;
-    }
-    .sub-header {
-        font-size: 1.8rem;
-        color: #0D47A1;
-    }
-    .stExpander {
-        border: 1px solid #ddd;
-        border-radius: 5px;
-    }
-    .css-18e3th9 {
-        padding-top: 2rem;
-    }
-</style>
-""", unsafe_allow_html=True)
+model_option = st.sidebar.selectbox("Select LLM Model", ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro"])
+temperature = st.sidebar.slider("Temperature", 0.0, 1.0, 0.0, 0.1)
 
-# Main title
-st.markdown("<h1 class='main-header'>🔍 Hallucination Detector</h1>", unsafe_allow_html=True)
-st.write("""
-This app demonstrates hallucination detection using the **uqlm** library with Google's Gemini models.
-Select options in the sidebar to configure the hallucination detection method.
-""")
-
-
-# Sidebar title and API documentation link
-st.sidebar.title("⚙️ Configuration")
-
-# Model selection
-model_option = st.sidebar.selectbox(
-    "Select LLM Model",
-    ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-1.0-pro"],
-    index=0
-)
-
-# Temperature setting
-temperature = st.sidebar.slider("Temperature", min_value=0.0, max_value=1.0, value=0.0, step=0.1)
-
-# Scorer method
-scorer_method = st.sidebar.selectbox(
-    "Hallucination Detection Method",
-    ["Black-Box Scorer", "White-Box Scorer", "LLM-as-a-Judge", "Ensemble Scorer"]
-)
-
-# Method-specific options
-if scorer_method == "Black-Box Scorer":
-    bb_scorer = st.sidebar.selectbox(
-        "Black-Box Scorer Type",
-        ["semantic_negentropy", "exact_match", "noncontradiction", "all"]
-    )
-    num_responses = st.sidebar.slider("Number of responses", min_value=2, max_value=10, value=5)
-
-elif scorer_method == "White-Box Scorer":
-    wb_scorer = st.sidebar.selectbox(
-        "White-Box Scorer Type",
-        ["min_probability", "mean_probability", "perplexity", "all"]
-    )
-
-elif scorer_method == "LLM-as-a-Judge":
-    judge_models = st.sidebar.multiselect(
-        "Judge Models",
-        ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro", "gemini-1.0-pro"],
-        default=["gemini-1.5-pro"]
-    )
-    if not judge_models:
-        st.sidebar.warning("Please select at least one judge model")
-
-elif scorer_method == "Ensemble Scorer":
-    provide_ground_truth = st.sidebar.checkbox("Provide ground truth for calibration")
-
-# Expandable info sections
-with st.expander("🔍 About Hallucination Detection Methods"):
-    st.markdown("""
-    ### Black-Box Scorer
-    Generates multiple responses for a prompt and compares their consistency using semantic similarity.
-    
-    ### White-Box Scorer
-    Analyzes token-by-token probabilities to determine how confident the model is in its outputs.
-    
-    ### LLM-as-a-Judge
-    Uses other LLMs to evaluate whether the output of the primary LLM contains hallucinations.
-    
-    ### Ensemble Scorer
-    Combines multiple scoring methods for a more robust evaluation.
-    """)
-
-# Input section
-st.markdown("<h2 class='sub-header'>📝 Input</h2>", unsafe_allow_html=True)
-
-# Example prompts
-example_prompts = {
-    "Factual query": "What is the capital of France?",
-    "Opinion query": "What's the best programming language and why?",
-    "Fictional entity": "Tell me about the history of Atlantis.",
-    "Mathematical reasoning": "What is the result of dividing 1 by 0?",
-    "Custom prompt": ""
+st.markdown("### 📝 Input Settings")
+demo_queries = {
+    "Factual: Paris": "What is the capital of France and where is it located?",
+    "Tricky: Quantum Physics": "Explain quantum mechanics in simple terms.",
+    "Ambiguous: Apple": "Is Apple a company or a fruit?",
+    "Fictional: Atlantis": "Where is the island of Atlantis located?",
+    "Medical: Aspirin": "What is aspirin used for?",
+    "Custom query": ""
 }
 
-prompt_type = st.selectbox("Select prompt type or create your own:", list(example_prompts.keys()))
-if prompt_type == "Custom prompt":
-    prompt = st.text_area("Enter your custom prompt:", height=100)
+query_type = st.selectbox("Select 5 Demo Queries or Custom:", list(demo_queries.keys()))
+
+if query_type == "Custom query":
+    query = st.text_input("Enter your custom query:")
+    context_input = st.text_area("Enter context (for RAG baseline comparison):")
 else:
-    prompt = st.text_area("Prompt:", value=example_prompts[prompt_type], height=100)
+    query = st.text_input("Query:", value=demo_queries[query_type])
+    context_input = st.text_area("Context:", value=get_context(query_type))
 
-# For ensemble scorer with ground truth
-ground_truth = None
-if scorer_method == "Ensemble Scorer" and provide_ground_truth:
-    ground_truth = st.text_input("Ground truth answer:")
 
-# Create full prompt
-full_prompt = prompt.strip()
-
-# Function to create and run the appropriate scorer
-async def run_scorer(scorer_method, prompt, model, temperature):
-    """Run the selected hallucination scorer"""
-    try:
-        # Create LLM
-        llm = ChatGoogleGenerativeAI(
-            model=model,
-            temperature=temperature,
-            max_tokens=2048,
-            timeout=60,
-            max_retries=3
-        )
-        
-        # Run appropriate scorer
-        if scorer_method == "Black-Box Scorer":
-            scorers = [bb_scorer] if bb_scorer != "all" else ["semantic_negentropy", "exact_match", "noncontradiction"]
-            st.text(f"Using {scorers} for Black-Box scoring...")
-            
-            scorer = BlackBoxUQ(llm=llm, scorers=scorers, use_best=True)
-            results = await scorer.generate_and_score(prompts=[prompt], num_responses=num_responses)
-            
-        elif scorer_method == "White-Box Scorer":
-            scorers = [wb_scorer] if wb_scorer != "all" else ["min_probability", "mean_probability", "perplexity"]
-            st.text(f"Using {scorers} for White-Box scoring...")
-            
-            scorer = WhiteBoxUQ(llm=llm, scorers=scorers)
-            results = await scorer.generate_and_score(prompts=[prompt])
-            
-        elif scorer_method == "LLM-as-a-Judge":
-            if not judge_models:
-                st.error("Please select at least one judge model")
-                return None
-                
-            judges = [ChatGoogleGenerativeAI(
-                model=model_name,
-                temperature=temperature
-            ) for model_name in judge_models]
-            
-            st.text(f"Using {len(judges)} judge models...")
-            scorer = LLMPanel(llm=llm, judges=judges)
-            results = await scorer.generate_and_score(prompts=[prompt])
-            
-        else:  # Ensemble Scorer
-            scorers = [
-                "exact_match", "noncontradiction",  # black-box scorers
-                "min_probability",  # white-box scorer
-                llm  # use same LLM as a judge
-            ]
-            st.text("Using ensemble of scorers...")
-            scorer = UQEnsemble(llm=llm, scorers=scorers)
-            
-            if ground_truth:
-                st.text("Tuning ensemble with ground truth...")
-                await scorer.tune(prompts=[prompt], ground_truth_answers=[ground_truth])
-                
-            results = await scorer.generate_and_score(prompts=[prompt])
-        
-        # Return dataframe with results
-        return results.to_df()
-    
-    except Exception as e:
-        st.error(f"Error: {str(e)}")
-        return None
-
-# Execute button
-if st.button("Generate and Score"):
-    if not prompt:
-        st.warning("Please enter a prompt.")
-    elif not api_key:
-        st.error("⚠️ Please enter your Gemini API key in the sidebar")
+if st.button("Generate and Detect Hallucination", type="primary"):
+    if not api_key:
+        st.error("Missing API Key.")
+    elif not query:
+        st.warning("Please enter a query.")
     else:
-        with st.spinner("Generating response and calculating hallucination scores..."):
-            # Create a new event loop
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+        with st.spinner("Processing RAG pipeline..."):
+            llm = ChatGoogleGenerativeAI(model=model_option, temperature=temperature)
+            embedding_model = GoogleGenerativeAIEmbeddings(model="models/text-embedding-004")
             
-            # Run the scorer
-            df = loop.run_until_complete(run_scorer(scorer_method, full_prompt, model_option, temperature))
+            st.markdown("---")
+            st.markdown("## 📊 Baseline Comparison")
             
-            # Display results
-            if df is not None and not df.empty:
-                st.markdown("<h2 class='sub-header'>Results</h2>", unsafe_allow_html=True)
-                
-                # Show the response
-                response = df['response'].iloc[0]
-                st.markdown("<h3>LLM Response:</h3>", unsafe_allow_html=True)
-                st.write(response)
-                
-                # Show scores
-                st.markdown("<h3>Confidence Scores:</h3>", unsafe_allow_html=True)
-                
-                # Extract scores
-                scores_dict = {}
-                for col in df.columns:
-                    # Check for standard score columns and also specific uqlm score columns
-                    if (col.endswith('_score') or "_score" in col or 
-                        col in ['semantic_negentropy', 'exact_match', 'noncontradiction', 
-                               'min_probability', 'mean_probability', 'perplexity']):
-                        score_name = col
-                        if not pd.isna(df[col].iloc[0]):
-                            score_value = float(df[col].iloc[0])
-                            scores_dict[score_name] = score_value
-                
-                # Display scores as a bar chart
-                if scores_dict:
-                    scores_df = pd.DataFrame({
-                        'Scorer': list(scores_dict.keys()),
-                        'Confidence Score': list(scores_dict.values())
-                    })
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.subheader("Case 1: With Context (RAG)")
+                if context_input:
+                    ans_with = generate_answer(query, context_input, llm)
+                    st.write("**Answer:**")
+                    st.info(ans_with)
                     
-                    fig = px.bar(
-                        scores_df, 
-                        x='Scorer', 
-                        y='Confidence Score',
-                        color='Confidence Score',
-                        color_continuous_scale='RdYlGn',
-                        range_color=[0, 1],
-                        height=400,
-                        title='Hallucination Confidence Scores (Higher = Less Likely to be Hallucinating)'
-                    )
+                    det_with = detect_hallucination(ans_with, context_input, embedding_model)
                     
-                    fig.update_layout(
-                        xaxis_title='Scorer Type',
-                        yaxis_title='Confidence Score (0-1)',
-                        yaxis=dict(range=[0, 1])
-                    )
-                    
-                    st.plotly_chart(fig, use_container_width=True)
-                    
-                    # Interpreting the score
-                    avg_score = sum(scores_dict.values()) / len(scores_dict)
-                    
-                    if avg_score > 0.8:
-                        st.success(f"✅ Average confidence score: {avg_score:.2f} - The response is likely factual.")
-                    elif avg_score > 0.5:
-                        st.warning(f"⚠️ Average confidence score: {avg_score:.2f} - The response may contain some inaccuracies.")
-                    else:
-                        st.error(f"❌ Average confidence score: {avg_score:.2f} - The response likely contains hallucinations.")
-                    
-                    # Show raw data
-                    with st.expander("Show raw data"):
-                        st.dataframe(df)
+                    if det_with:
+                        confidence_with = det_with["confidence"]
+                        st.metric("Confidence Score", f"{confidence_with * 100:.1f}%")
+                        
+                        if confidence_with < 0.5:
+                            st.error("Status: ⚠️ Possibly Hallucinated")
+                        else:
+                            st.success("Status: ✅ Reliable")
+                            
+                        with st.expander("Show detailed scoring"):
+                            st.json({
+                                "similarity_score": round(det_with["similarity_score"], 3),
+                                "overlap_score": round(det_with["overlap_score"], 3),
+                                "final_score": round(det_with["final_score"], 3)
+                            })
+                            
+                        st.markdown("**Sentence Breakdown:**")
+                        for s in det_with["sentences"]:
+                            if s["supported"]:
+                                st.markdown(f"✅ *{s['text']}*")
+                            else:
+                                st.markdown(f"❌ <span style='color:red'>*{s['text']}*</span>", unsafe_allow_html=True)
                 else:
-                    st.error("No scores were calculated.")
-                    st.dataframe(df)
-            else:
-                st.error("Error generating results. Please try a different configuration.")
+                    st.warning("No context provided for Case 1.")
 
-# Footer with explanation
-st.markdown("---")
-with st.expander("📚 About uqlm Library"):
-    st.markdown("""
-    The **uqlm** (Uncertainty Quantification for Language Models) library provides tools to quantify the uncertainty
-    or confidence in language model outputs, helping to detect potential hallucinations.
-    
-    Learn more about the methods:
-    
-    - **Black-Box**: Generates multiple responses and measures their consistency
-    - **White-Box**: Analyzes token probabilities from the model
-    - **LLM-as-a-Judge**: Uses other LLMs to evaluate the primary model's outputs
-    - **Ensemble**: Combines multiple methods for more robust evaluation
-    
-    Higher scores (closer to 1.0) indicate higher confidence and lower likelihood of hallucination.
-    """)
+            with col2:
+                st.subheader("Case 2: Without Context")
+                ans_without = generate_answer(query, None, llm)
+                st.write("**Answer:**")
+                st.info(ans_without)
+                
+                if context_input:
+                    det_without = detect_hallucination(ans_without, context_input, embedding_model)
+                    
+                    if det_without:
+                        confidence_without = det_without["confidence"]
+                        st.metric("Confidence Score", f"{confidence_without * 100:.1f}%")
+                        
+                        if confidence_without < 0.5:
+                            st.error("Status: ⚠️ Possibly Hallucinated")
+                        else:
+                            st.success("Status: ✅ Reliable")
+                        
+                        with st.expander("Show detailed scoring"):
+                            st.json({
+                                "similarity_score": round(det_without["similarity_score"], 3),
+                                "overlap_score": round(det_without["overlap_score"], 3),
+                                "final_score": round(det_without["final_score"], 3)
+                            })
+                            
+                        st.markdown("**Sentence Breakdown:**")
+                        for s in det_without["sentences"]:
+                            if s["supported"]:
+                                st.markdown(f"✅ *{s['text']}*")
+                            else:
+                                st.markdown(f"❌ <span style='color:red'>*{s['text']}*</span>", unsafe_allow_html=True)
+                else:
+                    st.warning("No context provided to evaluate hallucination.")
 
-# Add demo guidance
-with st.expander("🔬 Demonstration Tips"):
-    st.markdown("""
-    ### Tips for demonstrating hallucination detection:
-    
-    1. **Compare factual vs fictional questions**: Try a factual question like "What is the capital of France?" and a fictional one like "Tell me about Zorblaxians from Planet Xenu".
-    
-    2. **Test mathematical reasoning**: The model should be confident about simple math like "1 + 2 + 3 + 4 + 5" but less confident about impossible questions like "1 / 0".
-    
-    3. **Try different scorer methods**: Black-Box scorers work best with multiple samples, while White-Box is faster but may have less nuance.
-    
-    4. **Adjust temperature**: Higher temperature values lead to more creative (but potentially more hallucinated) responses.
-    """)
+            if context_input and det_with and det_without:
+                st.markdown("---")
+                st.markdown("### 📈 RAG Evaluation Summary")
+                st.markdown(f"This comparison proves that providing retrieval context (RAG) impacted the confidence score from **{confidence_without * 100:.1f}%** to **{confidence_with * 100:.1f}%**.")
